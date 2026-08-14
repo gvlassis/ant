@@ -1,3 +1,4 @@
+from functools import partial
 import torch
 import warnings
 from . import mlp
@@ -7,10 +8,64 @@ from . import vit
 from . import transformer
 from . import ngpt
 from . import parametrizations
+from . import rotations
 
 FAMILIES=["mlp", "mlp_image", "vgg", "resnet", "vit", "transformer", "ngpt"]
+LOW_PRECISIONS = ["none", "fp8", "nvfp4"]
 
-def get_model_opts(vocab_size=32000, family="transformer", parametrization="np", zeta=16, scale_type="1/sqrt(d)", c_input=0.02, c_hidden=0.02, c_output=0.02, k_input=1e-3, k_hidden=1e-3, k_output=1e-3, opt="adam", momentum=0.9, beta2=0.95, beta3=0.98, alpha=5, gamma=0.025, eps=1e-8, weight_decay=0, max_context=1024, test_parametrization=False, warning=True, backend="pytorch", device="cuda:0", comp=False):
+def low_precision(model, precision, nvfp4_rht=True):
+    try:
+        import transformer_engine.pytorch as te
+        from transformer_engine.common.recipe import Float8CurrentScaling, Format, NVFP4BlockScaling
+    except ImportError as error:
+        raise ImportError("FP8/NVFP4 training requires Transformer Engine: pip install --no-build-isolation transformer_engine[pytorch]") from error
+
+    if precision=="fp8":
+        available, reason = te.is_fp8_available(return_reason=True)
+        recipe = Float8CurrentScaling(fp8_format=Format.HYBRID)
+    elif precision=="nvfp4":
+        available, reason = te.is_nvfp4_available(return_reason=True)
+        recipe = NVFP4BlockScaling(disable_rht=not nvfp4_rht)
+
+    if not available:
+        raise RuntimeError(f"{precision.upper()} is unavailable: {reason}")
+
+    for module in model.modules():
+        if type(module) is torch.nn.Linear:
+            if module.in_features % 16 != 0 or module.out_features % 16 != 0:
+                raise ValueError(f"Transformer Engine Linear dimensions must be divisible by 16, got {module.in_features}x{module.out_features}")
+
+    def convert(module):
+        for name, child in list(module.named_children()):
+            if type(child) is torch.nn.Linear:
+                linear = te.Linear(child.in_features, child.out_features, bias=child.bias is not None, params_dtype=child.weight.dtype, device=child.weight.device)
+                linear.weight = child.weight
+                if child.bias is not None: linear.bias = child.bias
+                linear.train(child.training)
+                setattr(module, name, linear)
+            else:
+                convert(child)
+
+    convert(model)
+    model.low_precision_autocast = partial(te.autocast, recipe=recipe)
+
+    return model
+
+def get_model_opts(vocab_size=32000, family="transformer", parametrization="np", zeta=16, scale_type="1/sqrt(d)", c_input=0.02, c_hidden=0.02, c_output=0.02, k_input=1e-3, k_hidden=1e-3, k_output=1e-3, opt="adam", momentum=0.9, beta2=0.95, beta3=0.98, alpha=5, gamma=0.025, eps=1e-8, weight_decay=0, max_context=1024, test_parametrization=False, warning=True, backend="pytorch", device="cuda:0", comp=False, rotation="none", rotation_size=16, rotation_seed=0, precision="none", nvfp4_rht=True):
+    if rotation not in rotations.ROTATIONS:
+        raise ValueError(f"Unknown rotation: {rotation}")
+    if precision not in LOW_PRECISIONS:
+        raise ValueError(f"Unknown low precision: {precision}")
+    if rotation!="none":
+        if family!="transformer": raise ValueError("Native rotation only supports family=transformer")
+        if parametrization!="np": raise ValueError("Native rotation only supports parametrization=np")
+        if opt!="muon_scion": raise ValueError("Native rotation requires opt=muon_scion")
+        if backend not in {"pytorch", "flash2"}: raise ValueError("Native rotation with ALiBi only supports backend=pytorch or flash2")
+    if precision!="none" and family!="transformer":
+        raise ValueError("FP8/NVFP4 training currently only supports family=transformer")
+    if precision!="none" and parametrization!="np":
+        raise ValueError("FP8/NVFP4 training currently only supports parametrization=np")
+
     if warning and ((parametrization != "mup" and scale_type == "1/d") or (parametrization == "mup" and scale_type == "1/sqrt(d)")): warnings.warn(f"You use {scale_type} attention scaling even though the parametrization is {parametrization}", UserWarning)
     
     if family=="mlp":
@@ -58,7 +113,10 @@ def get_model_opts(vocab_size=32000, family="transformer", parametrization="np",
         d_head0 = 8
         ratio = 3
         model0 = transformer.Transformer(vocab_size, num_blocks, heads, d_head0, scale_type, ratio, backend=backend, max_context=max_context, std=c_input, test=False)
-        model = transformer.Transformer(vocab_size, num_blocks, heads, zeta*d_head0, scale_type, ratio, backend=backend, max_context=max_context, std=c_input, test=test_parametrization)
+        if rotation=="none":
+            model = transformer.Transformer(vocab_size, num_blocks, heads, zeta*d_head0, scale_type, ratio, backend=backend, max_context=max_context, std=c_input, test=test_parametrization)
+        else:
+            model = transformer.Transformer(vocab_size, num_blocks, heads, zeta*d_head0, scale_type, ratio, backend=backend, pos_type="alibi", max_context=max_context, norm_type="rms_scalar", act=mlp.RadialReLU2(rotation_size), std=c_input, test=test_parametrization)
         model_ = transformer.Transformer(vocab_size, num_blocks, heads, 2*d_head0, scale_type, ratio, backend=backend, max_context=max_context, std=c_input, test=False)
 
     elif family=="ngpt":
@@ -70,6 +128,8 @@ def get_model_opts(vocab_size=32000, family="transformer", parametrization="np",
         model_ = None
     
     model = model.to(device)
+    if rotation!="none": rotations.rotate(model, rotation_size, rotation_seed)
+    if precision!="none": model = low_precision(model, precision, nvfp4_rht)
     # AFTER .to()
     model_or_ddp = torch.nn.parallel.DistributedDataParallel(model) if torch.distributed.is_initialized() else model
     

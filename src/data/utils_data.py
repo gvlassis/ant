@@ -6,6 +6,7 @@ import torchvision.transforms.v2
 import sys
 from math import sqrt
 import collections
+import contextlib
 import numpy
 
 script_path = os.path.abspath(__file__)
@@ -338,7 +339,7 @@ def get_loss(dataset, model, batch_X, batch_Y, label_smoothing=0):
     return batch_Y_, loss
 
 @torch.no_grad()
-def approximate_loss(batches, iterator, dataset, model, dtype):
+def approximate_loss(batches, iterator, dataset, model, dtype, low_precision_autocast=None):
     model.eval()
 
     device = next(model.parameters()).device
@@ -346,7 +347,8 @@ def approximate_loss(batches, iterator, dataset, model, dtype):
     loss = 0
     for batch in range(batches):
         batch_X, batch_Y = next(iterator)
-        with torch.autocast(device_type=device.type, dtype=dtype):
+        low_precision_context = low_precision_autocast() if low_precision_autocast is not None else contextlib.nullcontext()
+        with torch.autocast(device_type=device.type, dtype=dtype), low_precision_context:
             loss += get_loss(dataset, model, batch_X.to(device), batch_Y.to(device), 0)[1].item()
     loss = loss/batches
 

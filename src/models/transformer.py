@@ -6,7 +6,7 @@ import math
 SCALE_TYPES = ["1/sqrt(d)", "1/d"]
 POS_TYPES = ["learned", "sinusoidal", "rope", "alibi"]
 BACKENDS = ["pytorch", "flash2", "flash3", "flash4", "flex", "cudnn"]
-NORM_TYPES = ["layer", "rms_learned", "rms_const", "sphere"]
+NORM_TYPES = ["layer", "rms_learned", "rms_const", "rms_scalar", "sphere"]
 CONV1D_BACKENDS = ["pytorch", "causal-conv1d"]
 
 def get_causal(context):
@@ -504,7 +504,7 @@ class Transformer(torch.nn.Module):
                 torch.nn.init.normal_(parameter, 0, std)
             elif isinstance(parent, (torch.nn.Linear, torch.nn.LayerNorm)) and suffix=="bias":
                 torch.nn.init.zeros_(parameter)
-            elif isinstance(parent, (torch.nn.LayerNorm, torch.nn.RMSNorm)) and suffix=="weight":
+            elif isinstance(parent, (torch.nn.LayerNorm, torch.nn.RMSNorm, mlp.RMSNormScalar)) and suffix=="weight":
                 torch.nn.init.ones_(parameter)
             elif isinstance(parent, mlp.Canon) and suffix=="weight":
                 b = 1/sqrt(self.canon_kernel_size)

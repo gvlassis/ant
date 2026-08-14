@@ -17,6 +17,7 @@ ant is a PyTorch-based Deep Learning framework. It is inspired by [nanoGPT](http
 10) Plotting through PGFPlots
 11) Pure PyTorch attention, FlashAttention, FlexAttention and cuDNN attention with RoPE, ALiBi and Sliding Window Attention (SWA)
 12) Distributed Data Parallel, torch.compile and Automatic Mixed Precision
+13) Hadamard-native Transformer training with periodic basis refreshes and FP8/NVFP4 Linear GEMMs
 
 <div align="center">
   <em>Model summary, learning rate schedule and logging in the terminal.</em><br>
@@ -50,6 +51,10 @@ ant is a PyTorch-based Deep Learning framework. It is inspired by [nanoGPT](http
 
         pip install -r requirements.txt
 
+   FP8/NVFP4 training additionally requires [NVIDIA Transformer Engine](https://docs.nvidia.com/deeplearning/transformer-engine/user-guide/installation.html):
+
+        pip install --no-build-isolation "transformer_engine[pytorch]"
+
 4) Prepare the dataset via `./src/data/make.py`. The dataset is first downloaded from Hugging Face, processed, and then saved as tensors in .pt files. If you are lazy 🦥, you can also directly [download](https://drive.google.com/drive/folders/1gje5UpFHehY-huibLdOKJWSTeSHRrSmU?usp=drive_link) the artifacts of the following command.
 
         python ./src/data/make.py --dataset climbmix10m
@@ -62,3 +67,9 @@ ant is a PyTorch-based Deep Learning framework. It is inspired by [nanoGPT](http
    A lot of settings (e.g. depth, number of heads) are configured in `./src/models/utils_models.py/get_model_opts()` and `./src/models/transformer.py`. For one node with 4 GPUs:
 
          OMP_NUM_THREADS=1 torchrun --standalone --nproc_per_node=4 ./src/train.py --opt shampoo --micro_batch_size 32 --train_batches 2000 --k_input 3e-3 --momentum 0.95 --beta2 0.95 --eps 1e-10 ./out/test
+
+   Hadamard-native NVFP4 training (NVFP4 requires Blackwell or newer):
+
+        python ./src/train.py --rotation hadamard --rotation_freq 200 --opt muon_scion --low_precision nvfp4 --nvfp4_rht False --dtype bfloat16 ./out/hadamard_nvfp4
+
+   `--nvfp4_rht False` disables Transformer Engine's separate, per-tensor RHT so the experiment isolates the persistent native basis. Muon's Newton-Schulz implementation uses BF16 internally, so its orthogonal equivariance is algebraic but only approximate numerically; refreshed and unrefreshed training trajectories are not expected to be bitwise identical.

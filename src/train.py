@@ -6,6 +6,7 @@ import argparse
 import data.utils_data
 import models.utils_models
 import models.transformer
+import models.rotations
 import utils
 import logging
 torch._logging.set_logs(all=logging.ERROR)
@@ -43,6 +44,10 @@ parser.add_argument("--family", help="Model architecture", choices=models.utils_
 parser.add_argument("--parametrization", help="(a)bc parametrization, as defined in Tensor Programs IV (https://arxiv.org/abs/2011.14522). np (No Parametrization) means that the initialization is handled internally by the model.", choices=models.parametrizations.PARAMETRIZATIONS, default="np")
 parser.add_argument("--zeta", help="Width scaling factor", type=int, default=16)
 parser.add_argument("--scale_type", help="Scaling factor applied prior to softmax", choices=models.transformer.SCALE_TYPES, default="1/sqrt(d)")
+parser.add_argument("--rotation", choices=models.rotations.ROTATIONS, default="none")
+parser.add_argument("--rotation_size", help="Block size of the radial activation and its Hadamard basis", type=int, default=16)
+parser.add_argument("--rotation_freq", help="Every how many completed batches to sample fresh bases", type=int, default=utils.INF)
+parser.add_argument("--rotation_seed", type=int, default=0)
 
 parser.add_argument("--decoupling", help="Decouples c/k_input, c/k_hidden and c/k_output. If coupled, they are controlled by c/k_input.", type=utils.str_to_bool, default=False)
 parser.add_argument("--c_input", type=float, default=0.02)
@@ -76,12 +81,41 @@ parser.add_argument("--update_freq", help="Every how many batches the train and 
 parser.add_argument("--model_device_index", help="CUDA device that stores the model", type=int, default=0)
 parser.add_argument("--dataset_device_type", choices=["cpu", "cuda"], help="Device type that preloads the dataset", default="cpu")
 parser.add_argument("--dtype", help="torch.dtype for Automatic Mixed Precision (AMP)", type=lambda x: getattr(torch, x), default="bfloat16")
+parser.add_argument("--low_precision", choices=models.utils_models.LOW_PRECISIONS, default="none")
+parser.add_argument("--nvfp4_rht", help="Use Transformer Engine's internal random Hadamard transform for NVFP4 quantization", type=utils.str_to_bool, default=True)
 parser.add_argument("--comp", help="Use torch.compile()", type=utils.str_to_bool, default=True)
 parser.add_argument("--backend", help="Scaled Dot Product Attention (SDPA) backend", choices=models.transformer.BACKENDS, default="flash2")
 parser.add_argument("--tokenizer_type", choices=data.utils_data.TOKENIZER_TYPES, help="Tokenizer library to use", default="tokenmonster")
 parser.add_argument("--tokenizer", help="Name/URL/File of the tokenizer", default="https://huggingface.co/gvlassis/tokenmonster/resolve/main/englishcode-32000-strict-nocapcode-v1-eot%3D14199.vocab?download=true")
 parser.add_argument("--eot_id", help="End-Of-Text token id", type=int, default=14199)
 args=parser.parse_args()
+
+if args.rotation_size < 1 or args.rotation_size & (args.rotation_size-1):
+    parser.error("--rotation_size must be a positive power of two")
+if args.rotation_freq < 1:
+    parser.error("--rotation_freq must be positive")
+if args.rotation=="none" and args.rotation_freq!=utils.INF:
+    parser.error("--rotation_freq requires --rotation hadamard")
+if args.rotation!="none" and (args.pre_norm or args.post_norm):
+    parser.error("Native rotation is incompatible with --pre_norm/--post_norm")
+if args.rotation!="none" and args.family!="transformer":
+    parser.error("Native rotation requires --family transformer")
+if args.rotation!="none" and args.parametrization!="np":
+    parser.error("Native rotation requires --parametrization np")
+if args.rotation!="none" and args.opt!="muon_scion":
+    parser.error("Native rotation requires --opt muon_scion")
+if args.rotation!="none" and args.backend not in {"pytorch", "flash2"}:
+    parser.error("Native rotation requires --backend pytorch or flash2")
+if args.low_precision!="none" and args.family!="transformer":
+    parser.error("FP8/NVFP4 training requires --family transformer")
+if args.low_precision!="none" and args.parametrization!="np":
+    parser.error("FP8/NVFP4 training requires --parametrization np")
+if args.low_precision!="none" and args.dtype!=torch.bfloat16:
+    parser.error("FP8/NVFP4 training requires --dtype bfloat16")
+if args.low_precision!="none" and args.context % 16 != 0:
+    parser.error("FP8/NVFP4 training requires --context to be divisible by 16")
+if args.low_precision!="none" and not torch.cuda.is_available():
+    parser.error("FP8/NVFP4 training requires CUDA")
 
 if torch.distributed.is_torchelastic_launched():
     # Get environment variables set by torchrun
@@ -162,10 +196,14 @@ train_iterator = data.utils_data.get_iterator(args.dataset, "train", dataset_dev
 val_iterator = data.utils_data.get_iterator(args.dataset, "val", dataset_device, args.micro_batch_size, args.context)
 
 if master and args.verbose: print("🧠 Initializing model")
-model_or_ddp, opts = models.utils_models.get_model_opts(args.vocab_size, args.family, args.parametrization, args.zeta, args.scale_type, c_input, c_hidden, c_output, k_input, k_hidden, k_output, args.opt, args.momentum, args.beta2, args.beta3, args.alpha, args.gamma, args.eps, args.weight_decay, args.context, args.test_parametrization and master, args.warning and master, args.backend, model_device, args.comp)
+model_or_ddp, opts = models.utils_models.get_model_opts(args.vocab_size, args.family, args.parametrization, args.zeta, args.scale_type, c_input, c_hidden, c_output, k_input, k_hidden, k_output, args.opt, args.momentum, args.beta2, args.beta3, args.alpha, args.gamma, args.eps, args.weight_decay, args.context, args.test_parametrization and master, args.warning and master, args.backend, model_device, args.comp, args.rotation, args.rotation_size, args.rotation_seed, args.low_precision, args.nvfp4_rht)
 model = model_or_ddp.module if torch.distributed.is_initialized() else model_or_ddp
 checkpoint_dict["checkpoint"].model = model
 checkpoint_dict["checkpoint"].opts = opts
+
+def low_precision_autocast():
+    if args.low_precision=="none": return contextlib.nullcontext()
+    return model.low_precision_autocast()
 
 if args.pre_norm: model = models.utils_models.weight_norm(model)
 
@@ -247,7 +285,7 @@ while checkpoint_dict["checkpoint"].train_batch < args.train_batches:
 
         # Only sync gradients in the last micro_train_batch
         with (model_or_ddp.no_sync() if torch.distributed.is_initialized() and micro_train_batch<accumulation-1 else contextlib.nullcontext()):
-            with torch.autocast(device_type=model_device_type, dtype=args.dtype):
+            with torch.autocast(device_type=model_device_type, dtype=args.dtype), low_precision_autocast():
                 micro_train_loss = get_loss(args.dataset, model_or_ddp, batch_train_X.to(model_device), batch_train_Y.to(model_device), args.label_smoothing)[1]/accumulation
                 train_loss += micro_train_loss.detach()
             scaler.scale(micro_train_loss).backward()
@@ -270,7 +308,7 @@ while checkpoint_dict["checkpoint"].train_batch < args.train_batches:
         else:
             train_loss_decorated = "%12.12s" % ("%f" % train_loss)
 
-        val_loss = data.utils_data.approximate_loss(args.val_batches, val_iterator, args.dataset, model, args.dtype)
+        val_loss = data.utils_data.approximate_loss(args.val_batches, val_iterator, args.dataset, model, args.dtype, low_precision_autocast)
         if val_loss < checkpoint_dict["checkpoint"].min_val_loss:
             checkpoint_dict["checkpoint"].min_val_loss = val_loss
             if args.save_model: torch.save(model.state_dict(), model_path)
@@ -428,6 +466,10 @@ while checkpoint_dict["checkpoint"].train_batch < args.train_batches:
         scheduler.step()
 
     checkpoint_dict["checkpoint"].train_batch += 1
+
+    if args.rotation!="none" and args.rotation_freq!=utils.INF and checkpoint_dict["checkpoint"].train_batch % args.rotation_freq == 0:
+        new_epoch = checkpoint_dict["checkpoint"].train_batch//args.rotation_freq
+        models.rotations.rebase(model, new_epoch-1, new_epoch, args.rotation_size, args.rotation_seed, opts)
     
     if args.checkpoint_freq != utils.INF and (checkpoint_dict["checkpoint"].train_batch % args.checkpoint_freq == 0):
         torch.distributed.checkpoint.save(checkpoint_dict, checkpoint_id=checkpoint_path)

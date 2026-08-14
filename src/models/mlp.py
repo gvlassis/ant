@@ -19,6 +19,20 @@ class SphereNorm(torch.nn.Module):
 
         return Y
 
+# RMSNorm with one gain for the whole feature dimension
+class RMSNormScalar(torch.nn.Module):
+    def __init__(self, d):
+        super().__init__()
+
+        self.d = d
+        self.weight = torch.nn.Parameter(torch.ones(1))
+
+    def forward(self, X):
+        Y = torch.nn.functional.rms_norm(X, (self.d,))
+        Y = self.weight.to(Y.dtype)*Y
+
+        return Y
+
 def get_norm(enable, norm_type, d, bias):
     if enable:
         if norm_type=="layer":
@@ -27,6 +41,8 @@ def get_norm(enable, norm_type, d, bias):
             norm = torch.nn.RMSNorm(d, elementwise_affine=True)
         elif norm_type=="rms_const":
             norm = torch.nn.RMSNorm(d, elementwise_affine=False)
+        elif norm_type=="rms_scalar":
+            norm = RMSNormScalar(d)
         elif norm_type=="sphere":
             norm = SphereNorm(dim=-1)
     else:
@@ -39,6 +55,23 @@ class ReLU2(torch.nn.Module):
         y = torch.nn.functional.relu(x)**2
 
         return y
+
+# Block-equivariant ReLU2: ReLU(||x||_rms)^2*x/||x||_rms = ||x||_rms*x
+class RadialReLU2(torch.nn.Module):
+    def __init__(self, block=16):
+        super().__init__()
+
+        self.block = block
+
+    # (batches*)context*d
+    def forward(self, X):
+        # (batches*)context*blocks*block
+        X_ = X.unflatten(-1, (X.shape[-1]//self.block, self.block))
+        norm = X_.norm(dim=-1, keepdim=True)/sqrt(self.block)
+
+        Y = norm*X_
+
+        return Y.flatten(-2,-1)
 
 class Abs(torch.nn.Module):
     def forward(self, x):

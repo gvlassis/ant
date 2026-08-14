@@ -9,7 +9,7 @@ warnings.formatwarning = get_formatwarning
 from . import optimizers
 
 PARAMETRIZATIONS = ["np", "sp", "ntk", "mup", "mf"]
-OPTIMIZERS = ["sgd", "adam", "kron", "pro", "shampoo", "laprop", "lion", "ademamix", "soap", "adopt", "marsadam", "cadam", "muon", "scion", "dash", "adamuon", "normuon", "unormuon", "aurora"]
+OPTIMIZERS = ["sgd", "adam", "kron", "pro", "shampoo", "laprop", "lion", "ademamix", "soap", "adopt", "marsadam", "cadam", "muon", "muon_scion", "scion", "dash", "adamuon", "normuon", "unormuon", "aurora"]
 
 def lookup_table1(parametrization, layer, fanin0, fanin, fanout0, fanout):
     if parametrization == "sp":
@@ -539,6 +539,28 @@ def parametrize(model0, model_or_ddp, model_, parametrization, c_input, c_hidden
             torch.optim.AdamW(input_params+vector_params, lr=3e-3, **adam_kwargs),
             muon.SingleDeviceMuon(hidden_params, lr=k_hidden, **muon_kwargs),
             # torch.optim.AdamW(output_params, lr=3e-3, **adam_kwargs)
+        ]
+
+    elif opt=="muon_scion":
+        import muon
+
+        adam_kwargs = {
+            "betas": (0.9, 0.95),
+            "eps": 1e-6,
+            "weight_decay": weight_decay,
+            "fused": True,
+        }
+
+        muon_kwargs = {
+            "momentum": momentum,
+            "weight_decay": weight_decay,
+        }
+
+        opts = [
+            # Row-L2 Scion commutes with right rotations of the tied embedding/head.
+            optimizers.ScionRow(input_params, lr=1, momentum=1-momentum, weight_decay=weight_decay),
+            torch.optim.AdamW(vector_params, lr=3e-3, **adam_kwargs),
+            muon.SingleDeviceMuon(hidden_params, lr=k_hidden, **muon_kwargs),
         ]
     
     # Feb, 2025
